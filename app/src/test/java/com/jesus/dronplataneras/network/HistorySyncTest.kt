@@ -54,7 +54,7 @@ class HistorySyncTest {
 
     @Test
     fun elHistorialTraeLoQueLaBaseDeLaPcNecesita() {
-        val j = JSONObject(HistorySync.body(Historial(listOf(lote), listOf(mision), listOf(vuelo))))
+        val j = JSONObject(HistorySync.chunks(Historial(listOf(lote), listOf(mision), listOf(vuelo))).single())
         assertEquals(1, j.getInt("v"))
 
         val l = j.getJSONArray("lotes").getJSONObject(0)
@@ -89,8 +89,62 @@ class HistorySyncTest {
     @Test
     fun unVueloSinSuMisionNoSeEnvia() {
         // No pasa con la base del teléfono (la misión se borra en cascada), pero la PC rechazaría el envío entero
-        val j = JSONObject(HistorySync.body(Historial(listOf(lote), emptyList(), listOf(vuelo))))
+        val j = JSONObject(HistorySync.chunks(Historial(listOf(lote), emptyList(), listOf(vuelo))).single())
         assertEquals(0, j.getJSONArray("vuelos").length())
         assertEquals(0, j.getJSONArray("misiones").length())
+        assertEquals(1, j.getJSONArray("lotes").length())      // el lote sí va aunque no tenga misiones
+    }
+
+    @Test
+    fun sinNadaSeEnviaUnHistorialVacio() {
+        val j = JSONObject(HistorySync.chunks(Historial(emptyList(), emptyList(), emptyList())).single())
+        assertEquals(1, j.getInt("v"))
+        assertEquals(0, j.getJSONArray("lotes").length())
+    }
+
+    // Tres misiones del mismo lote, cada una con un vuelo que lleva una ruta grande (como las de relieve)
+    private fun misionN(n: Int, ruta: String): Pair<MisionCompleta, VueloCompleto> {
+        val m = mision.copy(mision = mision.mision.copy(id = 10L + n, uuid = "22222222-2222-4222-8222-22222222222$n", nombre = "Sector $n"))
+        val v = vuelo.copy(
+            vuelo = vuelo.vuelo.copy(id = 20L + n, uuid = "33333333-3333-4333-8333-33333333333$n", misionId = 10L + n, rutaJson = ruta),
+            salidas = listOf(vuelo.salidas.single().copy(id = 30L + n, uuid = "44444444-4444-4444-8444-44444444444$n", vueloId = 20L + n))
+        )
+        return m to v
+    }
+
+    @Test
+    fun unHistorialGrandeSeParteEnEnviosQueSeSostienenSolos() {
+        val partes = (1..3).map { misionN(it, "x".repeat(3_000)) }
+        val h = Historial(listOf(lote), partes.map { it.first }, partes.map { it.second })
+
+        assertEquals(1, HistorySync.chunks(h).count())                    // con el tamaño normal cabe todo en uno
+        val envios = HistorySync.chunks(h, maxBytes = 4_500).map { JSONObject(it) }.toList()
+        assertEquals(3, envios.size)                                      // cada misión con su vuelo no cabe junta con otra
+
+        val misiones = mutableListOf<String>()
+        val vuelos = mutableListOf<String>()
+        for (e in envios) {
+            val lotes = (0 until e.getJSONArray("lotes").length()).map { e.getJSONArray("lotes").getJSONObject(it).getString("uuid") }
+            val ms = (0 until e.getJSONArray("misiones").length()).map { e.getJSONArray("misiones").getJSONObject(it) }
+            val vs = (0 until e.getJSONArray("vuelos").length()).map { e.getJSONArray("vuelos").getJSONObject(it) }
+            // Cada envío trae el lote de sus misiones y la misión de sus vuelos: la PC lo guarda sin esperar a los otros
+            assertTrue(ms.all { it.getString("lote") in lotes })
+            assertTrue(vs.all { v -> ms.any { it.getString("uuid") == v.getString("mision") } })
+            misiones += ms.map { it.getString("uuid") }
+            vuelos += vs.map { it.getString("uuid") }
+        }
+        // Nada se pierde ni se repite entre los envíos
+        assertEquals(3, misiones.size)
+        assertEquals(3, misiones.distinct().size)
+        assertEquals(3, vuelos.size)
+        assertEquals(3, vuelos.distinct().size)
+    }
+
+    @Test
+    fun unaMisionQueSolaPasaElLimiteVaEnteraEnSuEnvio() {
+        val (m, v) = misionN(1, "x".repeat(10_000))
+        val envios = HistorySync.chunks(Historial(listOf(lote), listOf(m), listOf(v)), maxBytes = 1_000).toList()
+        assertEquals(1, envios.size)
+        assertEquals(1, JSONObject(envios.single()).getJSONArray("vuelos").length())
     }
 }
