@@ -19,11 +19,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.jesus.dronplataneras.planning.DroneProfile
 import kotlin.math.min
 import kotlin.math.tan
 
-/** Campo de visión vertical de la cámara del Mini 3 en video 16:9 (~24 mm equivalentes). Ajustar si la mira se corre al inclinar el gimbal. */
-private const val MINI3_VERTICAL_FOV_DEG = 45.8
+/** Campo de visión vertical de la cámara del Mini 3 en video 16:9 (el del perfil del dron). */
+private val MINI3_VERTICAL_FOV_DEG = DroneProfile.MINI_3.videoVerticalFovDeg
 
 private const val RETICLE_SIZE_DP = 48f
 private val OutOfFrameAmber = Color(0xFFFFB300)
