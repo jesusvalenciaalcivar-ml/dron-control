@@ -63,6 +63,28 @@ object RouteChecks {
             captureMode = estimate.mode
         )
 
+    /**
+     * Convierte una ruta que sigue el terreno en una ruta volable: cada waypoint lleva su altura sobre el despegue y el terreno
+     * bajo él, y la ruta lleva la altura sobre el suelo y el despegue que se supuso (al despegar se recalculan, ver
+     * [WaypointPlan.rebasedTo]).
+     */
+    fun reliefToPlan(name: String, relief: ReliefPlanner.Result, estimate: FlightEstimate): WaypointPlan {
+        val r = relief.route
+        return WaypointPlan(
+            missionName = name,
+            altitudeM = r.aglM,
+            speedMs = estimate.speedMs,
+            photoEveryM = estimate.photoSpacingM,
+            headingDeg = relief.coverage.sweepBearingDeg,
+            waypoints = r.points.indices.map { i ->
+                Waypoint(r.points[i].latitude, r.points[i].longitude, r.altitudeM(i), surveyLeg = r.surveyLeg[i], groundM = r.groundM[i])
+            },
+            captureMode = estimate.mode,
+            aglM = r.aglM,
+            takeoffGroundM = r.takeoffGroundM
+        )
+    }
+
     private fun distanceToRing(poly: List<XY>, p: XY): Double = poly.indices.minOf { i ->
         val a = poly[i]
         val b = poly[(i + 1) % poly.size]

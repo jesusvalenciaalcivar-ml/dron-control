@@ -53,12 +53,13 @@ object SortiePlanner {
         if (startIndex !in 0 until n - 1) return SplitResult.Ok(emptyList())
         require(speedMs > 0) { "La velocidad debe ser positiva" }
 
-        // Longitud de cada tramo y su tiempo (los giros entre pasadas cuestan más)
+        // Longitud de cada tramo y su tiempo (los giros entre pasadas cuestan más; en una pendiente fuerte manda la velocidad vertical)
         val legM = DoubleArray(n)
         val legS = DoubleArray(n)
         for (i in 1 until n) {
             legM[i] = wps[i - 1].distanceTo(wps[i])
-            legS[i] = legM[i] / speedMs + if (!wps[i].surveyLeg) Photogrammetry.TURN_SECONDS else 0.0
+            legS[i] = Photogrammetry.legSeconds(legM[i], wps[i].altitudeM - wps[i - 1].altitudeM, speedMs, profile) +
+                if (!wps[i].surveyLeg) Photogrammetry.TURN_SECONDS else 0.0
         }
         val hasPassMarks = (startIndex + 1 until n).any { !wps[it].surveyLeg }
         // Una salida puede terminar en `to` si la siguiente pasada empieza en to+1

@@ -114,9 +114,59 @@ object TelemetryPacket {
     }.toString()
 
     private fun flat(points: List<Pair<Double, Double>>, max: Int): JSONArray {
-        val step = (points.size + max - 1) / max
-        val kept = if (step > 1) points.filterIndexed { i, _ -> i % step == 0 || i == points.lastIndex } else points
+        val kept = if (points.size > max) thin(points, max) else points
         return JSONArray().also { a -> kept.forEach { (lat, lon) -> a.put(round(lat, 6)); a.put(round(lon, 6)) } }
+    }
+
+    /**
+     * Deja a lo sumo [max] puntos conservando la forma: quita los que casi no se apartan de la recta entre sus vecinos (Douglas–Peucker, con una tolerancia
+     * que crece hasta que quepan), así las esquinas del zigzag no se pierden aunque la ruta traiga cientos de puntos intermedios (ruta con relieve). El primero
+     * y el último siempre quedan. Si ni con una tolerancia enorme cabe, se toma uno de cada tantos.
+     */
+    private fun thin(points: List<Pair<Double, Double>>, max: Int): List<Pair<Double, Double>> {
+        val (lat0, lon0) = points.first()
+        val kx = 111_320.0 * Math.cos(Math.toRadians(lat0))
+        val ky = 110_574.0
+        val x = DoubleArray(points.size) { (points[it].second - lon0) * kx }
+        val y = DoubleArray(points.size) { (points[it].first - lat0) * ky }
+        var tol = 1.0
+        while (tol < 5_000.0) {
+            val keep = douglasPeucker(x, y, tol)
+            if (keep.size <= max) return keep.map { points[it] }
+            tol *= 1.6
+        }
+        val step = (points.size + max - 1) / max
+        return points.filterIndexed { i, _ -> i % step == 0 || i == points.lastIndex }
+    }
+
+    private fun douglasPeucker(x: DoubleArray, y: DoubleArray, tol: Double): List<Int> {
+        val keep = BooleanArray(x.size)
+        keep[0] = true
+        keep[x.lastIndex] = true
+        val stack = ArrayDeque<Pair<Int, Int>>()
+        stack.add(0 to x.lastIndex)
+        while (stack.isNotEmpty()) {
+            val (lo, hi) = stack.removeLast()
+            if (hi - lo < 2) continue
+            val dx = x[hi] - x[lo]
+            val dy = y[hi] - y[lo]
+            val len = Math.hypot(dx, dy)
+            var worst = -1
+            var worstDist = tol
+            for (k in lo + 1 until hi) {
+                val d = if (len < 1e-9) Math.hypot(x[k] - x[lo], y[k] - y[lo]) else Math.abs(dx * (y[k] - y[lo]) - dy * (x[k] - x[lo])) / len
+                if (d > worstDist) {
+                    worstDist = d
+                    worst = k
+                }
+            }
+            if (worst >= 0) {
+                keep[worst] = true
+                stack.add(lo to worst)
+                stack.add(worst to hi)
+            }
+        }
+        return keep.indices.filter { keep[it] }
     }
 
     private fun round(x: Double, decimals: Int): Double {

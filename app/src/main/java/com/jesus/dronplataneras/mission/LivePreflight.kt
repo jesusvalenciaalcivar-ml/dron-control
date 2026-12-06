@@ -24,7 +24,8 @@ fun livePreflightInput(plan: WaypointPlan?, options: Options): PreflightInput {
         batteryRequiredPct = options.requiredBatteryPct,
         gimbalPitchDeg = DroneInfo.gimbalPitch.value,
         routeOutsideM = options.routeOutsideM,
-        maxRouteAltitudeM = plan?.waypoints?.maxOfOrNull { it.altitudeM } ?: 0.0,
+        // el tránsito hasta el primer waypoint (terreno más alto en el camino) también sube el dron: cuenta para el límite de altura
+        maxRouteAltitudeM = maxOf(plan?.waypoints?.maxOfOrNull { it.altitudeM } ?: 0.0, options.transitAltitudeM ?: 0.0),
         captureMode = plan?.captureMode ?: CaptureMode.VIDEO,
         videoSecondsAvailable = DroneInfo.videoSecondsAvailable.value,
         videoSecondsRequired = options.videoSecondsRequired,

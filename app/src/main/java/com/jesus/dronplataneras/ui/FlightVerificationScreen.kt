@@ -131,15 +131,15 @@ fun FlightVerificationScreen(
     val nextPlan = if (plan != null && next != null) plan.slice(next.from, next.to) else null
 
     val options = Options(
-        requiredBatteryPct = next?.batteryRequiredPct ?: 100,
+        requiredBatteryPct = next?.batteryRequiredPct ?: profile.maxRequiredBatteryPct,
         routeOutsideM = outside,
-        videoSecondsRequired = if (plan?.captureMode == CaptureMode.VIDEO && next != null) next.lengthM / speed else 0.0,
+        videoSecondsRequired = if (plan?.captureMode == CaptureMode.VIDEO && nextPlan != null) nextPlan.travelSeconds(speed, profile) else 0.0,
         photosRequired = if (plan?.captureMode == CaptureMode.PHOTO && next != null && plan.photoEveryM > 0) next.lengthM / plan.photoEveryM + 2 else 0.0
     )
     val checks = Preflight.evaluate(livePreflightInput(nextPlan, options), profile)
     val blocking = Preflight.blockers(checks)
     val ready = plan != null && next != null && blocking.isEmpty()
-    val batteryRequired = next?.batteryRequiredPct ?: 100
+    val batteryRequired = next?.batteryRequiredPct ?: profile.maxRequiredBatteryPct
     val batteryLow = connected && t.batteryPercent in 1 until batteryRequired
     val totalEstimateMin = sorties.sumOf { it.flightMinutes }
 
@@ -450,7 +450,9 @@ fun FlightVerificationScreen(
             text = {
                 Text(
                     (if (sorties.size > 1) "La misión necesita ${salidasHechas + sorties.size} salidas (una por batería). " else "") +
-                        "El dron ${if (flying) "subirá" else "despegará y subirá"} en vertical a ${plan.altitudeM.toInt()} m y recorrerá " +
+                        "El dron ${if (flying) "subirá" else "despegará y subirá"} " +
+                        (if (plan.followsTerrain) "y volará a ${plan.altitudeM.toInt()} m sobre el terreno (las alturas se ajustan al sitio de despegue) "
+                        else "en vertical a ${plan.altitudeM.toInt()} m ") + "y recorrerá " +
                         "${next.to - next.from + 1} waypoints (%.1f km, ≈ %s). ".format(next.lengthM / 1000, formatDuration(next.flightMinutes)) +
                         (if (plan.captureMode == CaptureMode.VIDEO) "Grabará video de corrido durante el barrido. " else "") +
                         "Al terminar volverá a casa y aterrizará.\n\n" +

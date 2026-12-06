@@ -1,6 +1,9 @@
 package com.jesus.dronplataneras.planning
 
 import com.jesus.dronplataneras.mission.CaptureMode
+import kotlin.math.atan
+import kotlin.math.hypot
+import kotlin.math.tan
 
 /**
  * Perfil del dron. Valores por defecto: DJI Mini 3 (cámara 1/1.3", 12 MP 4:3, FOV 82.1°,
@@ -12,9 +15,8 @@ data class DroneProfile(
     val imageHeightPx: Int = 3024,
     val diagonalFovDeg: Double = 82.1,
     /**
-     * Video 4K 16:9. Se supone que conserva el ancho de campo de la foto 4:3 (recorta arriba y
-     * abajo), así que el cuadro de video cubre el mismo ancho y menos alto. Confirmar en campo
-     * midiendo el ancho real de un cuadro sobre un objeto de medida conocida.
+     * Video 4K 16:9. Se supone que conserva el ancho de campo de la foto 4:3 (recorta arriba y abajo), así que el cuadro de video cubre el
+     * mismo ancho y menos alto; un video no puede ver más ancho que el sensor. El escritorio usa el mismo modelo (`ortomosaico/src/config.py`).
      */
     val videoWidthPx: Int = 3840,
     val videoHeightPx: Int = 2160,
@@ -32,12 +34,33 @@ data class DroneProfile(
     val minPhotoIntervalS: Double = 2.5,
     val maxAltitudeM: Double = 120.0,
     val climbSpeedMs: Double = 3.0,
+    /**
+     * Velocidad vertical máxima que la app ordena en la ruta (m/s). Es un valor prudente elegido por la app, no el límite del dron: en una
+     * pendiente fuerte manda ella, no la velocidad de crucero, y el dron frena en horizontal para no quedarse atrás.
+     */
+    val maxVerticalSpeedMs: Double = 2.0,
     /** Reserva de batería que debe quedar al terminar (para volver y aterrizar). */
-    val batteryReservePct: Int = 25
+    val batteryReservePct: Int = 25,
+    /**
+     * Cuánta batería se da por gastada antes de despegar (%). Entre conectar, configurar y revisar, el operador despega con 95–99 %, no con
+     * 100 %: una salida no puede pedir más de `100 − este valor`, o una misión de varias baterías exigiría una primera batería al 100 %.
+     */
+    val startBatteryMarginPct: Int = 5
 ) {
-    /** Segundos de vuelo de misión (sin la reserva) que caben en una batería completa. */
+    /** Campo de visión vertical del video (grados): el del ancho de la foto 4:3 ([diagonalFovDeg]) con la proporción del cuadro de video. */
+    val videoVerticalFovDeg: Double
+        get() {
+            val halfWidth = tan(Math.toRadians(diagonalFovDeg / 2)) * imageWidthPx / hypot(imageWidthPx.toDouble(), imageHeightPx.toDouble())
+            return Math.toDegrees(2 * atan(halfWidth * videoHeightPx / videoWidthPx))
+        }
+
+    /** Lo máximo que puede pedir una salida de batería al despegar (%): la batería llena menos el margen de [startBatteryMarginPct]. */
+    val maxRequiredBatteryPct: Int
+        get() = 100 - startBatteryMarginPct
+
+    /** Segundos de vuelo de misión (sin la reserva) que caben en una salida: lo que da una batería de [maxRequiredBatteryPct] %. */
     val missionBudgetS: Double
-        get() = maxFlightTimeMin * 60 * usableFlightFraction * (100 - batteryReservePct) / 100.0
+        get() = maxFlightTimeMin * 60 * usableFlightFraction * (maxRequiredBatteryPct - batteryReservePct) / 100.0
 
     companion object {
         val MINI_3 = DroneProfile()

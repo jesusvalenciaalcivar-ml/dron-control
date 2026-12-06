@@ -83,6 +83,19 @@ class TelemetryPacketTest {
         assertFalse(JSONObject(TelemetryPacket.plan(1L, 2, plan(home = null))).has("home"))
     }
 
+    @Test fun lasEsquinasDelZigzagSobrevivenAlAdelgazarUnaRutaConMuchosPuntosIntermedios() {
+        // 5 esquinas separadas por 200 puntos colineales cada una (como una ruta con relieve): 801 puntos que deben quedar en <= MAX_ROUTE_POINTS
+        val esquinas = listOf(0.0 to 0.0, 0.0 to 0.004, -0.0001 to 0.004, -0.0001 to 0.0, -0.0002 to 0.0)
+        val ruta = esquinas.zipWithNext().flatMap { (a, b) -> (0 until 200).map { i -> (a.first + (b.first - a.first) * i / 200) to (a.second + (b.second - a.second) * i / 200) } } + esquinas.last()
+        assertTrue(ruta.size > TelemetryPacket.MAX_ROUTE_POINTS)
+        val o = JSONObject(TelemetryPacket.plan(1L, 2, plan(route = ruta))).getJSONArray("ruta")
+        val enviados = (0 until o.length() / 2).map { o.getDouble(2 * it) to o.getDouble(2 * it + 1) }
+        assertTrue(enviados.size <= TelemetryPacket.MAX_ROUTE_POINTS)
+        esquinas.forEach { (lat, lon) ->
+            assertTrue("falta la esquina $lat,$lon", enviados.any { Math.abs(it.first - lat) < 2e-6 && Math.abs(it.second - lon) < 2e-6 })
+        }
+    }
+
     @Test fun rutaMuyLargaSeAdelgazaSinPerderElFinal() {
         val route = (0 until 1000).map { it * 1e-5 to -79.0 }
         val ruta = JSONObject(TelemetryPacket.plan(1L, 2, plan(route = route))).getJSONArray("ruta")
