@@ -31,7 +31,7 @@ object MapConfig {
     /** Tipo de mapa elegido; se recuerda entre sesiones y lo usan todos los mapas de la app. */
     val mapType = mutableStateOf(MapType.SATELITE)
 
-    private const val PREFS = "agroscan_mapa"
+    internal const val PREFS = "agroscan_mapa"
 
     /**
      * Cambia el tipo de mapa de toda la app y lo recuerda para la próxima sesión.
@@ -42,7 +42,10 @@ object MapConfig {
             .edit().putString("tipo", type.name).apply()
     }
 
-    /** Rango de zoom que se descarga para uso sin conexión (18 ≈ 0,6 m/píxel en Ecuador). */
+    /**
+     * Rango de zoom que se descarga para uso sin conexión (18 ≈ 0,6 m/píxel en Ecuador). **Sin internet el mapa no pasa del zoom máximo**: más
+     * cerca no hay mosaicos guardados y se vería en blanco ([AgroMap] lo limita cuando no hay red).
+     */
     const val OFFLINE_MIN_ZOOM: Byte = 10
     const val OFFLINE_MAX_ZOOM: Byte = 18
 
@@ -70,6 +73,7 @@ object MapConfig {
         hasToken = token.startsWith("pk.")
         if (hasToken) MapboxOptions.accessToken = token
         else Log.e(TAG, "Falta MAPBOX_ACCESS_TOKEN (pk.…) en local.properties: el mapa no cargará imágenes")
+        OfflineMaps.init(app)       // el TileStore de los mapas es el de las descargas: antes de crear ningún mapa
         NetworkMonitor.start(app)
         initialized = true
     }

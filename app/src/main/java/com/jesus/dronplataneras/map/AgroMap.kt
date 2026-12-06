@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jesus.dronplataneras.survey.LatLon
 import com.jesus.dronplataneras.telemetry.DroneInfo
+import com.mapbox.maps.CameraBoundsOptions
 import com.mapbox.maps.EdgeInsets
 import com.mapbox.maps.MapView
 import com.mapbox.maps.dsl.cameraOptions
@@ -85,6 +86,9 @@ fun AgroMap(
     val context = LocalContext.current
     remember { MapConfig.init(context) }
     val online by NetworkMonitor.isOnline
+    val mapsOnline = NetworkMonitor.mapsOnline
+    // Sin internet solo hay mosaicos hasta el zoom descargado: más cerca el mapa saldría en blanco
+    val maxZoom = if (mapsOnline) 19.0 else MapConfig.OFFLINE_MAX_ZOOM.toDouble()
     val mapType by MapConfig.mapType
     val sdkHeading by DroneInfo.heading
     val density = LocalDensity.current.density
@@ -104,7 +108,7 @@ fun AgroMap(
         when {
             pts.size >= 2 -> {
                 val pad = 48.0 * density
-                viewport.setCameraOptions(viewport.cameraForCoordinates(pts, cameraOptions { }, EdgeInsets(pad, pad, pad, pad), 19.0, null))
+                viewport.setCameraOptions(viewport.cameraForCoordinates(pts, cameraOptions { }, EdgeInsets(pad, pad, pad, pad), maxZoom, null))
             }
             pts.size == 1 -> viewport.setCameraOptions { center(pts[0]) }
             fallbackCenter != null -> viewport.setCameraOptions { center(fallbackCenter.toPoint()) }
@@ -144,6 +148,11 @@ fun AgroMap(
                     quickZoomEnabled = interactive
                 }
                 onMapReady(mapView)
+            }
+
+            // Tope de zoom: el descargado cuando no hay internet (si no, al acercar se pierde el mapa)
+            MapEffect(mapsOnline) { mapView ->
+                mapView.mapboxMap.setBounds(CameraBoundsOptions.Builder().maxZoom(if (mapsOnline) 22.0 else MapConfig.OFFLINE_MAX_ZOOM.toDouble()).build())
             }
 
             // Cuadrícula métrica (solo sin internet)
@@ -222,6 +231,15 @@ fun AgroMap(
             }
         }
 
+        if (!mapsOnline && interactive) {
+            Text(
+                "Sin internet: se ve lo guardado en Mapas sin conexión",
+                color = Color.White, fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.BottomStart).padding(8.dp)
+                    .background(Color(0xB3000000), CircleShape).padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+
         if (!MapConfig.hasToken) {
             Text(
                 "Falta MAPBOX_ACCESS_TOKEN en local.properties",
@@ -266,7 +284,7 @@ fun AgroMap(
                     MapRoundButton(Icons.Filled.CropFree, "Ver todo el lote") {
                         val pad = 48.0 * density
                         scope.launch {
-                            viewport.easeTo(viewport.cameraForCoordinates(all, cameraOptions { }, EdgeInsets(pad, pad, pad, pad), 19.0, null))
+                            viewport.easeTo(viewport.cameraForCoordinates(all, cameraOptions { }, EdgeInsets(pad, pad, pad, pad), maxZoom, null))
                         }
                     }
                 }
