@@ -81,9 +81,14 @@ object MissionExecutor {
 
     private const val LOOP_MS = 100L                 // 10 Hz (DJI recomienda 5–25 Hz)
     private const val ARRIVAL_RADIUS_M = 1.5
+    /** Velocidad horizontal mínima que se ordena (m/s): por debajo el dron deriva con el viento. */
+    private const val MIN_SPEED_MS = 0.3
     private const val ALTITUDE_TOLERANCE_M = 1.5
+    /** Margen (s) sobre lo que tardaría en subir a media velocidad vertical antes de dar por fallida la subida (p. ej. si el dron tiene un límite de altura menor). */
+    private const val CLIMB_MARGIN_S = 20.0
     private const val TAKEOFF_DONE_ALT_M = 0.5           // el despegue automático del Mini 3 se estabiliza a ~0.9-1.0 m
-    private const val MAX_VERTICAL_SPEED_MS = 2.0
+    /** A menos de esta distancia del primer waypoint se deja la altura de tránsito y se toma la de la ruta. */
+    private const val TRANSIT_DESCENT_RADIUS_M = 10.0
     private const val DIRECTION_CHECK_MAX_DEG = 60.0
     /** Tras cambiar de waypoint el dron aún frena/gira: no se juzga la dirección hasta que se asiente. */
     private const val DIRECTION_SETTLE_MS = 3000L
@@ -149,6 +154,7 @@ object MissionExecutor {
 
     private var onFinished: ((Outcome) -> Unit)? = null
     private var captureMode = CaptureMode.VIDEO
+    private var transitAltitudeM: Double? = null
     private var log: FlightLogWriter? = null
     private var recStartMs: Long? = null
     private var recEndMs: Long? = null
@@ -174,6 +180,7 @@ object MissionExecutor {
         }
         this.onFinished = onFinished
         this.log = options.log
+        this.transitAltitudeM = options.transitAltitudeM
         this.captureMode = plan.captureMode
         paused = false
         authorityLost = false
@@ -257,12 +264,23 @@ object MissionExecutor {
         val startedAt = System.currentTimeMillis()
         val wps = plan.waypoints
         val videoMode = plan.captureMode == CaptureMode.VIDEO
-        event("inicio", mapOf("waypoints" to wps.size, "modo" to plan.captureMode.json, "altura_m" to plan.altitudeM))
+        event(
+            "inicio",
+            buildMap {
+                put("waypoints", wps.size)
+                put("modo", plan.captureMode.json)
+                put("altura_m", plan.altitudeM)
+                // Ruta con relieve: altura sobre el suelo que se mantiene y terreno del despegue con que se calcularon las alturas
+                plan.aglM?.let { put("agl_m", it) }
+                plan.takeoffGroundM?.let { put("suelo_despegue_m", it) }
+                transitAltitudeM?.let { put("altura_transito_m", it) }
+            }
+        )
 
         // El regreso a casa del dron sube a 100 m de fábrica (aves, batería, tiempo): se baja a la altura de la ruta + margen.
         // Vale para todos los regresos (fin de misión, botón RTH, batería baja y protecciones del dron). Si falla no se aborta:
         // queda la altura que tuviera el dron y se avisa.
-        val rthM = FlightActions.returnHomeHeightFor(wps.maxOf { it.altitudeM })
+        val rthM = FlightActions.returnHomeHeightFor(maxOf(wps.maxOf { it.altitudeM }, transitAltitudeM ?: Double.NEGATIVE_INFINITY))
         FlightActions.setReturnHomeHeight(rthM) { error ->
             event(if (error == null) "rth_altura" else "rth_altura_error", mapOf("altura_m" to rthM, "detalle" to error))
             if (error != null) update { copy(message = "No se pudo bajar la altura de regreso a casa a $rthM m (queda la del dron): $error") }
@@ -328,11 +346,22 @@ object MissionExecutor {
         }
 
         // 3. Subir en vertical a la altura de misión (por encima de plantas, árboles y cables)
-        update { copy(phase = Phase.CLIMBING, message = "Subiendo a ${wps.first().altitudeM.toInt()} m") }
+        // Con relieve, el tránsito hasta el primer waypoint puede cruzar terreno más alto que el del waypoint: se sube a la altura que lo libra
+        val climbAlt = maxOf(wps.first().altitudeM, transitAltitudeM ?: Double.NEGATIVE_INFINITY)
+        update { copy(phase = Phase.CLIMBING, message = "Subiendo a ${climbAlt.toInt()} m") }
         legType = "ascenso"
-        while (abs(wps.first().altitudeM - alt) > ALTITUDE_TOLERANCE_M) {
+        if (climbAlt > wps.first().altitudeM) event("altura_transito", mapOf("altura_m" to climbAlt, "primer_wp_m" to wps.first().altitudeM))
+        val climbStartedAt = System.currentTimeMillis()
+        val climbLimitMs = ((abs(climbAlt - alt) / (profile.maxVerticalSpeedMs * 0.5) + CLIMB_MARGIN_S) * 1000).toLong()
+        while (abs(climbAlt - alt) > ALTITUDE_TOLERANCE_M) {
             if (shouldAbort(profile)) return
-            send(0.0, 0.0, verticalSpeed(wps.first().altitudeM), heading)
+            if (System.currentTimeMillis() - climbStartedAt > climbLimitMs) {
+                return hold(
+                    EndReason.TAKEOFF_FAILED,
+                    "El dron no llegó a ${climbAlt.toInt()} m a tiempo (está a ${"%.0f".format(alt)} m). Revisa el límite de altura del dron en DJI Fly"
+                )
+            }
+            send(0.0, 0.0, verticalSpeed(climbAlt, profile), heading)
             delay(LOOP_MS)
         }
 
@@ -387,15 +416,31 @@ object MissionExecutor {
                     continue
                 }
                 val here = LatLon(lat, lon)
-                val v = LocalFrame(here).toXY(target)              // vector hasta el objetivo (m)
+                val frame = LocalFrame(here)
+                val v = frame.toXY(target)              // vector hasta el objetivo (m)
                 val dist = v.length()
                 val altErr = target.altitudeM - alt
                 if (dist < ARRIVAL_RADIUS_M && abs(altErr) < ALTITUDE_TOLERANCE_M) break
 
-                // Velocidad: crucero, frenando al acercarse
-                val sp = minOf(speed, maxOf(0.5, dist * 0.4))
+                // Altura que toca en este punto del tramo: la del perfil entre el waypoint anterior y este (con terreno plano, la misma).
+                // En el tramo de llegada al primer waypoint se mantiene la altura de tránsito hasta acercarse.
+                val prev = if (i > 0) wps[i - 1] else null
+                val legM = prev?.distanceTo(target) ?: 0.0
+                val climb = prev?.let { target.altitudeM - it.altitudeM } ?: 0.0
+                val desiredAlt = when {
+                    prev != null -> LegGuidance.desiredAltitude(
+                        prev.altitudeM, target.altitudeM, LegGuidance.progress(frame.toXY(prev), v, XY(0.0, 0.0))
+                    )
+                    dist > TRANSIT_DESCENT_RADIUS_M -> climbAlt
+                    else -> target.altitudeM
+                }
+
+                // Velocidad: crucero, frenando al acercarse y en las pendientes donde la subida no alcanzaría
+                val sp = minOf(speed, maxOf(0.5, dist * 0.4), LegGuidance.horizontalLimitMs(legM, climb, profile.maxVerticalSpeedMs))
+                    .coerceAtLeast(MIN_SPEED_MS)
                 val cmd = if (dist > 0.01) v * (sp / dist) else XY(0.0, 0.0)
-                send(cmd.y, cmd.x, verticalSpeed(target.altitudeM), heading)
+                val feedForward = if (legM > 0.5) climb / legM * sp else 0.0
+                send(cmd.y, cmd.x, LegGuidance.verticalCommandMs(desiredAlt, alt, feedForward, profile.maxVerticalSpeedMs), heading)
 
                 // Verificación de ejes: si el dron se mueve en otra dirección que la ordenada, detener.
                 // No se juzga justo después de cambiar de waypoint: el dron todavía frena y gira.
@@ -519,8 +564,8 @@ object MissionExecutor {
         return false
     }
 
-    private fun verticalSpeed(targetAlt: Double) =
-        ((targetAlt - alt) * 0.8).coerceIn(-MAX_VERTICAL_SPEED_MS, MAX_VERTICAL_SPEED_MS)
+    private fun verticalSpeed(targetAlt: Double, profile: DroneProfile) =
+        LegGuidance.verticalCommandMs(targetAlt, alt, 0.0, profile.maxVerticalSpeedMs)
 
     /** Envía velocidades en marco tierra (m/s) y rumbo absoluto (grados brújula). */
     private fun send(north: Double, east: Double, up: Double, headingDeg: Double) {

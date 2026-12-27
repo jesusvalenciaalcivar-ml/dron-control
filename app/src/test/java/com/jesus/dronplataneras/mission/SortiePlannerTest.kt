@@ -38,14 +38,16 @@ class SortiePlannerTest {
         assertEquals(1, s.size)
         assertEquals(0, s[0].from)
         assertEquals(plan.waypoints.lastIndex, s[0].to)
-        assertTrue(s[0].batteryRequiredPct <= 100)
+        assertTrue(s[0].batteryRequiredPct <= profile.maxRequiredBatteryPct)
     }
 
     @Test fun bigRouteSplitsIntoSeveralSortiesThatEachFit() {
         val plan = bigPlan()
         val s = ok(SortiePlanner.split(plan, 0, home = origin, speedMs = speed))
         assertTrue("debería necesitar más de una batería", s.size > 1)
-        s.forEach { assertTrue("salida ${it.index} pide ${it.batteryRequiredPct}%", it.batteryRequiredPct <= 100) }
+        // ninguna salida pide más de lo que da la batería menos el margen de despegue: con 97 % se puede despegar cualquiera
+        s.forEach { assertTrue("salida ${it.index} pide ${it.batteryRequiredPct}%", it.batteryRequiredPct <= profile.maxRequiredBatteryPct) }
+        assertTrue(s.dropLast(1).all { it.batteryRequiredPct <= 97 })
     }
 
     @Test fun sortiesCoverTheWholeRouteWithoutGapsOrOverlap() {
@@ -127,8 +129,20 @@ class SortiePlannerTest {
     }
 
     @Test fun budgetMatchesBatteryFormula() {
-        // lo que cabe en el presupuesto de la salida equivale exactamente al 100 % de batería
+        // lo que cabe en el presupuesto de la salida equivale a la batería llena menos el margen de despegue (95 %)
         val pct = Photogrammetry.batteryRequiredPct(profile.missionBudgetS, profile)
-        assertEquals(100, pct)
+        assertEquals(profile.maxRequiredBatteryPct, pct)
+        assertEquals(95, pct)
+    }
+
+    @Test fun aFullSortieCanTakeOffWithTheBatteryTheOperatorReallyHas() {
+        // Con la batería en 97 % (conectar, configurar y revisar gasta unos puntos) la primera salida de una misión larga puede despegar
+        val first = ok(SortiePlanner.split(bigPlan(), 0, home = origin, speedMs = speed)).first()
+        val input = PreflightInput(
+            hasPlan = true, connected = true, satellites = 15, linkQuality = 80, homeSet = true, batteryPct = 97,
+            batteryRequiredPct = first.batteryRequiredPct, gimbalPitchDeg = -90.0, maxRouteAltitudeM = 60.0
+        )
+        val battery = Preflight.evaluate(input, profile).first { it.label == "Batería" }
+        assertTrue(battery.ok)
     }
 }

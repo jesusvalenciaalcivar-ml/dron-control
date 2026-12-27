@@ -13,6 +13,9 @@ import com.jesus.dronplataneras.planning.DroneProfile
 import com.jesus.dronplataneras.sdk.AppStatus
 import com.jesus.dronplataneras.survey.LatLon
 import com.jesus.dronplataneras.telemetry.TelemetryManager
+import com.jesus.dronplataneras.terrain.TerrainStore
+import com.jesus.dronplataneras.terrain.TransitCorridor
+import com.jesus.dronplataneras.terrain.elevationM
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -80,12 +83,23 @@ object MissionRunner {
             AppStatus.message.value = "Ya hay una salida en curso"
             return false
         }
-        val sub = plan.slice(sortie.from, sortie.to)
+        // Ruta con relieve: las alturas se recalculan con el terreno del punto de despegue real, antes de revisar nada
+        val ground = when (val g = groundForTakeoff(appContext, plan, sortie)) {
+            is Ground.Failed -> {
+                AppStatus.message.value = g.reason
+                return false
+            }
+            else -> g as? Ground.Ready
+        }
+        val flown = ground?.plan ?: plan
+        val sub = flown.slice(sortie.from, sortie.to)
         val speed = plan.speedMs ?: profile.maxMissionSpeedMs
         val options = Options(
+            transitAltitudeM = ground?.transitAltitudeM,
             requiredBatteryPct = sortie.batteryRequiredPct,
             routeOutsideM = routeOutsideM,
-            videoSecondsRequired = if (plan.captureMode == CaptureMode.VIDEO) sub.lengthM() / speed else 0.0,
+            // con relieve el dron frena en las pendientes: el video dura lo que tarda el recorrido, no lo que da largo / velocidad
+            videoSecondsRequired = if (plan.captureMode == CaptureMode.VIDEO) sub.travelSeconds(speed, profile) else 0.0,
             photosRequired = if (plan.captureMode == CaptureMode.PHOTO && plan.photoEveryM > 0) sub.lengthM() / plan.photoEveryM + 2 else 0.0
         )
         // Mismo criterio que la pantalla y que el ejecutor; evita crear historial de una salida que no va a despegar
@@ -135,6 +149,42 @@ object MissionRunner {
             return false
         }
         return true
+    }
+
+    /** El terreno del despegue y lo que de él se deduce para la ruta con relieve. */
+    private sealed interface Ground {
+        class Ready(val plan: WaypointPlan, val transitAltitudeM: Double?) : Ground
+        class Failed(val reason: String) : Ground
+        object NotNeeded : Ground
+    }
+
+    /**
+     * Para una ruta que sigue el terreno: la ruta con las alturas recalculadas para despegar desde donde está el dron ahora, y la altura
+     * de tránsito hasta su primer waypoint. Se usa el mismo modelo de terreno para el origen y la ruta, así su sesgo se cancela.
+     * Si no hay datos del terreno no se vuela: con la altura supuesta al planear, un despegue más bajo dejaría el dron más cerca de los árboles.
+     */
+    private suspend fun groundForTakeoff(appContext: Context, plan: WaypointPlan, sortie: Sortie): Ground {
+        if (!plan.followsTerrain) return Ground.NotNeeded
+        val t = TelemetryManager.telemetry.value
+        // El origen que registrará el dron es donde está al despegar; si ya lo registró, ese
+        val home = if (t.homeLocationSet) LatLon(t.homeLatitude, t.homeLongitude) else LatLon(t.latitude, t.longitude)
+        if (home.latitude == 0.0 && home.longitude == 0.0) return Ground.Failed("Sin posición GPS del dron: no se puede calcular la altura sobre el terreno")
+        val route = plan.waypoints.subList(sortie.from, sortie.to + 1)
+        AppStatus.message.value = "Cargando el terreno…"      // si faltan teselas y hay red, tarda unos segundos
+        val loaded = TerrainStore.load(appContext, listOf(home) + route)
+        val homeGround = loaded.model.elevationM(home)
+            ?: return Ground.Failed(
+                "No hay datos de terreno para el punto de origen (faltan ${loaded.missing} de ${loaded.requested} teselas). " +
+                    "Conecta el teléfono a internet una vez, con la ruta abierta, para guardarlos"
+            )
+        val rebased = plan.rebasedTo(homeGround)
+        val transit = TransitCorridor.requiredAltitudeM(loaded.model, home, route.first(), homeGround, plan.aglM ?: 0.0)
+            ?: return Ground.Failed("No hay datos de terreno para el tránsito hasta el primer waypoint")
+        val flown = rebased.waypoints.subList(sortie.from, sortie.to + 1)
+        Log.i(TAG, "Despegue a %.1f m sobre el mar; esta salida va de %.1f a %.1f m sobre el despegue; tránsito a %.1f m".format(
+            homeGround, flown.minOf { it.altitudeM }, flown.maxOf { it.altitudeM }, transit
+        ))
+        return Ground.Ready(rebased, transit.takeIf { it > rebased.waypoints[sortie.from].altitudeM })
     }
 
     private suspend fun closeSortie(repo: AgroRepository, ctx: RunContext, sortie: Sortie, plan: WaypointPlan, outcome: Outcome) {

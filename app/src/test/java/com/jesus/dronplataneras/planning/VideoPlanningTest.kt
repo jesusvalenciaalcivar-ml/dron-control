@@ -26,6 +26,14 @@ class VideoPlanningTest {
         assertTrue(video.second < photo.second)
     }
 
+    @Test fun videoVerticalFovMatchesTheVideoFootprint() {
+        // El campo de visión vertical del video (lo usa la mira de vértices y es el que asume el escritorio) sale del mismo modelo que la huella
+        val fov = DroneProfile.MINI_3.videoVerticalFovDeg
+        assertEquals(42.8, fov, 0.05)
+        val footprint = Photogrammetry.footprint(60.0, mode = CaptureMode.VIDEO)
+        assertEquals(2 * 60.0 * kotlin.math.tan(Math.toRadians(fov / 2)), footprint.second, 1e-6)
+    }
+
     @Test fun canopyHeightShrinksFootprintAndSpacing() {
         val ground = Photogrammetry.lineSpacingM(60.0, 75.0, mode = CaptureMode.VIDEO)
         val canopy = Photogrammetry.lineSpacingM(60.0, 75.0, mode = CaptureMode.VIDEO, canopyHeightM = 5.0)

@@ -76,13 +76,13 @@ de confirmación al reconectar.
 | `altura_m` | Altura de la ruta, en metros |
 | `modo` | `video` o `foto` |
 | `home` | Punto de origen `[lat, lon]`; ausente si aún no está fijado |
-| `ruta` | Lista **plana** `[lat1, lon1, lat2, lon2, …]` con los waypoints de la **ruta completa** (6 decimales). Con más de 150 puntos se envía uno de cada k, siempre con el último |
+| `ruta` | Lista **plana** `[lat1, lon1, lat2, lon2, …]` con los waypoints de la **ruta completa** (6 decimales). Con más de 150 puntos se quitan los que casi no se apartan de la recta entre sus vecinos (Douglas–Peucker, tolerancia creciente desde 1 m), así las esquinas del zigzag se conservan aunque la ruta traiga cientos de puntos intermedios (ruta con relieve); siempre quedan el primero y el último |
 
 ## Paquete `lote`
 ```json
 {"v":1,"tipo":"lote","seq":1044,"t_ms":1793022406991,"perimetro":[-0.2990,-79.4890,-0.2990,-79.4870,-0.3010,-79.4870,-0.3010,-79.4890]}
 ```
-- `perimetro`: lista plana `[lat1, lon1, …]` con los vértices del lote en orden de captura (el último no repite el primero). Con más de 60 puntos se envía uno de cada k.
+- `perimetro`: lista plana `[lat1, lon1, …]` con los vértices del lote en orden de captura (el último no repite el primero). Con más de 60 puntos se quitan los que casi no cambian la forma (misma simplificación que `ruta`).
 
 ## Cómo decide la PC que hay señal
 Hay señal si llegó un `tel` hace menos de **3 s**. Pasado ese tiempo muestra "Sin señal · último dato hace N s" y conserva la última posición en rojo. La misión en curso solo se muestra si el `plan` tiene menos de 15 s.
@@ -200,8 +200,11 @@ Los **lotes** (con su perímetro), las **misiones** (con sus parámetros y ruta)
 de la PC (PostgreSQL), para su pantalla de Inicio y lo que venga después (`network/HistorySync`).
 
 **Cuándo:** en cada envío de los registros de vuelo (al cerrar cada salida y con "Enviar vuelos pendientes"), después de las salidas.
-Va **todo el historial cada vez**, no solo lo nuevo: son pocos KB, no se marca nada en el teléfono y la PC nunca queda a medias. La PC
-guarda cada fila por su UUID, así que repetir no duplica nada.
+Va **todo el historial cada vez**, no solo lo nuevo: no se marca nada en el teléfono y la PC nunca queda a medias. La PC guarda cada
+fila por su UUID, así que repetir no duplica nada. Como las rutas que siguen el relieve pesan cientos de KB por misión y por vuelo, el
+historial **se parte en varios `POST /sync`** de unos 8 MB (la PC rechaza más de 64 MB de una vez). Cada envío es completo por sí solo: lleva
+misiones enteras, con su lote y todos sus vuelos y salidas (y los lotes sin misiones van en el primero), así que la PC los guarda uno por
+uno, cada uno en su transacción, sin importar el orden.
 
 `POST /sync`:
 ```json
@@ -220,7 +223,8 @@ guarda cada fila por su UUID, así que repetir no duplica nada.
 
 Respuestas: `200 {"ok":true,"lotes":1,"misiones":1,"vuelos":1,"salidas":1}`; `409` si nadie inició sesión en la PC (todo queda a nombre
 de quien tiene la sesión: el teléfono no tiene cuentas); `400` si algo no es válido; `500` si la base de la PC falló. En todos los
-errores la PC no guarda **nada** (una sola transacción) y el siguiente envío trae todo otra vez. El teléfono lo anota en su registro del
+errores la PC no guarda **nada de ese envío** (una sola transacción por envío; si el historial va en varios y falla el segundo, el primero
+ya quedó guardado) y el siguiente envío trae todo otra vez. El teléfono lo anota en su registro del
 enlace y lo muestra al pulsar "Enviar vuelos pendientes".
 
 **Lo que no hace:** lo borrado en el teléfono no se borra en la PC, y lo que se edite en la PC no vuelve al teléfono.

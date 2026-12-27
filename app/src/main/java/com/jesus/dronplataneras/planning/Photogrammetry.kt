@@ -1,6 +1,7 @@
 package com.jesus.dronplataneras.planning
 
 import com.jesus.dronplataneras.mission.CaptureMode
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.sqrt
 import kotlin.math.tan
@@ -91,19 +92,34 @@ object Photogrammetry {
         }
     }
 
-    /** Segundos de vuelo de una ruta: pasadas, giros, subida/bajada y tránsito de ida y vuelta. */
+    /** Fracción de la velocidad vertical máxima que se usa al seguir el terreno; el resto queda para corregir (ver [legSeconds]). */
+    const val VERTICAL_USE = 0.8
+
+    /**
+     * Segundos que tarda un tramo de [lengthM] m horizontales con un desnivel de [climbM] m: lo que mande, la velocidad de la pasada
+     * o la vertical máxima. En una pendiente fuerte el dron frena en horizontal para poder subir o bajar a tiempo.
+     */
+    fun legSeconds(lengthM: Double, climbM: Double, speedMs: Double, p: DroneProfile = DroneProfile.MINI_3): Double =
+        maxOf(lengthM / speedMs, abs(climbM) / (p.maxVerticalSpeedMs * VERTICAL_USE))
+
+    /**
+     * Segundos de vuelo de una ruta: pasadas, giros, subida/bajada y tránsito de ida y vuelta.
+     * [extraS]: segundos que suma el relieve (tramos donde manda la velocidad vertical; ver [legSeconds]).
+     */
     fun flightSeconds(
         pathLengthM: Double,
         turns: Int,
         altitudeM: Double,
         speedMs: Double,
         transitM: Double = 0.0,
-        p: DroneProfile = DroneProfile.MINI_3
+        p: DroneProfile = DroneProfile.MINI_3,
+        extraS: Double = 0.0
     ): Double =
         pathLengthM / speedMs +
             turns * TURN_SECONDS +
             2 * altitudeM / p.climbSpeedMs +
-            2 * transitM / p.maxMissionSpeedMs
+            2 * transitM / p.maxMissionSpeedMs +
+            extraS
 
     /** % de batería para volar [seconds], con la reserva de seguridad incluida. */
     fun batteryRequiredPct(seconds: Double, p: DroneProfile = DroneProfile.MINI_3): Int =
@@ -123,7 +139,9 @@ object Photogrammetry {
         mode: CaptureMode = CaptureMode.PHOTO,
         canopyHeightM: Double = 0.0,
         /** Traslape frontal; por defecto el mismo que el lateral. En video se puede subir sin costo de vuelo. */
-        frontOverlapPct: Double = overlapPct
+        frontOverlapPct: Double = overlapPct,
+        /** Segundos que añade el relieve a la ruta (ver [flightSeconds]). */
+        reliefExtraS: Double = 0.0
     ): FlightEstimate {
         val (w, h) = footprint(altitudeM, p, mode, canopyHeightM)
         val pxW = if (mode == CaptureMode.VIDEO) p.videoWidthPx else p.imageWidthPx
@@ -132,8 +150,9 @@ object Photogrammetry {
         val photoSpacing = h * (1 - frontOverlapPct / 100)
         val speed = missionSpeedMs(photoSpacing, p, mode, gsd)
         val photos = if (pathLengthM <= 0) 0 else ceil(pathLengthM / photoSpacing).toInt() + passes
-        val seconds = flightSeconds(pathLengthM, passes, altitudeM, speed, transitM, p)
-        val videoMin = if (mode == CaptureMode.VIDEO) pathLengthM / speed / 60 else 0.0
+        val seconds = flightSeconds(pathLengthM, passes, altitudeM, speed, transitM, p, reliefExtraS)
+        // el relieve alarga el video (se frena en las pendientes): se cuenta entero, que es lo prudente para el espacio de la microSD
+        val videoMin = if (mode == CaptureMode.VIDEO) (pathLengthM / speed + reliefExtraS) / 60 else 0.0
         return FlightEstimate(
             gsdCmPx = gsd,
             footprintWidthM = w,

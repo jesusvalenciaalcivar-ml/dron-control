@@ -189,7 +189,7 @@ Un **despegue** con una batería: cubre un tramo de la ruta.
 ## 3. La ruta (JSON)
 
 Es el contrato entre el planificador y el ejecutor. Se guarda en `misiones.rutaWaypointsJson` y `vuelos.rutaJson`, y también se puede importar/exportar.
-Versión actual: **2**. La genera `WaypointPlan.toJson()` y la lee `WaypointPlan.parse()` (acepta además un GeoJSON `LineString`).
+Versión actual: **3** (añade el relieve; una ruta sin esos campos se lee igual). La genera `WaypointPlan.toJson()` y la lee `WaypointPlan.parse()` (acepta además un GeoJSON `LineString`).
 
 ```json
 {
@@ -202,9 +202,11 @@ Versión actual: **2**. La genera `WaypointPlan.toJson()` y la lee `WaypointPlan
   "rumbo_deg": 90,
   "modo_captura": "video",
   "gimbal_pitch_deg": -90,
+  "agl_m": 60,
+  "despegue_supuesto_m": 1523.4,
   "waypoints": [
-    { "lat": -3.2601, "lon": -79.9602, "alt_m": 60, "foto": false, "barrido": false },
-    { "lat": -3.2611, "lon": -79.9590, "alt_m": 60, "foto": false, "barrido": true }
+    { "lat": -3.2601, "lon": -79.9602, "alt_m": 60, "foto": false, "barrido": false, "suelo_m": 1523.4 },
+    { "lat": -3.2611, "lon": -79.9590, "alt_m": 71.2, "foto": false, "barrido": true, "suelo_m": 1534.6 }
   ]
 }
 ```
@@ -218,12 +220,15 @@ Versión actual: **2**. La genera `WaypointPlan.toJson()` y la lee `WaypointPlan
 | `rumbo_deg` | grados brújula | Rumbo fijo del dron durante la misión (0 = norte, 90 = este); si falta, mantiene el actual |
 | `modo_captura` | `video`/`foto` | Si falta se asume `video` |
 | `gimbal_pitch_deg` | grados | Inclinación del gimbal (−90 = nadir; rango −90–0) |
+| `agl_m` | m | Ruta con relieve: altura que se mantiene **sobre el terreno** (5–120). Sin él la ruta es de altura fija sobre el despegue |
+| `despegue_supuesto_m` | m s. n. m. | Ruta con relieve: terreno del punto de origen con el que se calcularon las `alt_m`. Al despegar se recalculan con el origen real (`WaypointPlan.rebasedTo`) |
 | `waypoints[].lat/lon` | grados WGS84 | Posición |
-| `waypoints[].alt_m` | m | Altura de ese waypoint (por defecto `altura_m`) |
+| `waypoints[].alt_m` | m | Altura de ese waypoint sobre el despegue (por defecto `altura_m`). Con relieve = `suelo_m + agl_m − despegue_supuesto_m`; puede ser negativa si el terreno baja del origen |
+| `waypoints[].suelo_m` | m s. n. m. | Ruta con relieve: altura del terreno bajo el punto, según el modelo de elevación. Todos los waypoints lo traen o ninguno |
 | `waypoints[].foto` | bool | Disparar al llegar (solo modo foto) |
 | `waypoints[].barrido` | bool | `true` = el tramo que **llega** a este waypoint es de barrido; `false` = giro/tránsito. Marca dónde empieza cada pasada, que es donde se corta entre baterías o se reanuda. Sin el campo se asume `true` |
 
-Validaciones al importar: 2–2000 waypoints, coordenadas en rango y distintas de (0,0), altura 5–120 m, velocidad 0,5–15 m/s.
+Validaciones al importar: 2–2000 waypoints, coordenadas en rango y distintas de (0,0), altura 5–120 m (en una ruta con relieve: −100 a 120 m sobre el despegue y `agl_m` de 5 a 120), velocidad 0,5–15 m/s.
 
 ## 4. Perímetro copiado en cada vuelo
 
@@ -260,7 +265,8 @@ Cada línea tiene `t_ms` y `evento`, más los campos propios del evento:
 
 | Evento | Campos | Cuándo |
 |---|---|---|
-| `inicio` | `waypoints`, `modo`, `altura_m` | Empieza la salida |
+| `inicio` | `waypoints`, `modo`, `altura_m`, `agl_m`, `suelo_despegue_m`, `altura_transito_m` | Empieza la salida. Las tres últimas solo en una ruta con relieve: altura sobre el suelo, terreno del origen real (m s. n. m.) y altura de tránsito si hubo que subir más para librar el camino al primer waypoint |
+| `altura_transito` | `altura_m`, `primer_wp_m` | Antes del primer waypoint el dron sube más que la altura de este para librar el terreno del camino |
 | `rth_altura`, `rth_altura_error` | `altura_m`, `detalle` | Al empezar la salida se fija la altura de regreso a casa del dron (altura máxima de la ruta + 5 m, entre 20 y 500 m). `rth_altura_error` = el dron no la aceptó y conserva la que tenía (de fábrica, 100 m); la misión no se aborta |
 | `rumbo_a_waypoint` | `wp`, `tramo` | Empieza un tramo |
 | `waypoint_alcanzado` | `wp` | Llega a un waypoint |

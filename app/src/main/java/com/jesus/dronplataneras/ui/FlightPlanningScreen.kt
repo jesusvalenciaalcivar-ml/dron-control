@@ -49,12 +49,18 @@ import com.jesus.dronplataneras.planning.CoveragePlanner
 import com.jesus.dronplataneras.planning.DroneProfile
 import com.jesus.dronplataneras.planning.OverlapPreset
 import com.jesus.dronplataneras.planning.Photogrammetry
+import com.jesus.dronplataneras.planning.ReliefAdvice
+import com.jesus.dronplataneras.planning.ReliefPlanner
 import com.jesus.dronplataneras.planning.RouteChecks
 import com.jesus.dronplataneras.sdk.AppStatus
 import com.jesus.dronplataneras.survey.LatLon
 import com.jesus.dronplataneras.survey.PolygonGeometry
 import com.jesus.dronplataneras.survey.SurveySession
+import com.jesus.dronplataneras.telemetry.TelemetryManager
+import com.jesus.dronplataneras.terrain.TerrainStore
+import com.jesus.dronplataneras.terrain.elevationM
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,6 +98,11 @@ fun FlightPlanningScreen(
     var captura by remember { mutableStateOf(CaptureMode.VIDEO) }
     var loaded by remember { mutableStateOf(false) }
     var mapExpanded by remember { mutableStateOf(false) }
+    // Relieve: terreno bajado para esta zona, si la ruta lo sigue y cuántas veces se pidió reintentar la descarga
+    var terrain by remember { mutableStateOf<TerrainStore.Loaded?>(null) }
+    var terrainLoading by remember { mutableStateOf(false) }
+    var terrainRetry by remember { mutableIntStateOf(0) }
+    var seguirRelieve by remember { mutableStateOf(true) }
 
     // Carga inicial: lote + misión existente (la indicada o la última del lote)
     LaunchedEffect(loteId, misionId) {
@@ -122,26 +133,63 @@ fun FlightPlanningScreen(
     val profile = DroneProfile.MINI_3
     // El traslape se calcula en la copa del cultivo, que está más cerca de la cámara que el suelo
     val lineSpacing = Photogrammetry.lineSpacingM(altura.toDouble(), traslape.toDouble(), profile, captura, copa.toDouble())
-    val preview = remember(puntos.toList(), altura, traslape, margen, copa, captura) {
-        CoveragePlanner.plan(puntos.toList(), margen.toDouble(), lineSpacing)
+
+    // Terreno: se baja (o se toma del disco) al cambiar el perímetro; el punto de origen del dron, si ya lo registró, entra en la zona
+    val homePoint = remember(terrainRetry) {
+        TelemetryManager.telemetry.value.takeIf { it.homeLocationSet }?.let { LatLon(it.homeLatitude, it.homeLongitude) }
     }
+    val vertices = puntos.toList()
+    LaunchedEffect(vertices, terrainRetry) {
+        if (vertices.size < 3) return@LaunchedEffect
+        delay(500)                       // mientras se arrastran los puntos no se baja nada
+        terrainLoading = true
+        terrain = TerrainStore.load(context, vertices + listOfNotNull(homePoint))
+        terrainLoading = false
+    }
+
+    // La huella de la cámara en la copa (ancho a lo ancho de la pasada, alto a lo largo): las puntas del lote que ningún tramo de barrido cubre (el margen las
+    // retira mucho cuando son agudas) se visitan con un tramo extra
+    val (huellaAncho, huellaAlto) = Photogrammetry.footprint(altura.toDouble(), profile, captura, copa.toDouble())
+    val flatPreview = remember(vertices, altura, traslape, margen, copa, captura) {
+        CoveragePlanner.plan(vertices, margen.toDouble(), lineSpacing, coverHalfAlongM = huellaAlto / 2, coverHalfAcrossM = huellaAncho / 2)
+    }
+    // La velocidad de la pasada solo depende de la cámara y la altura: se necesita antes de elegir la dirección de las pasadas
+    val cruiseSpeedMs = Photogrammetry.estimate(
+        0.0, 0, altura.toDouble(), traslape.toDouble(), p = profile, mode = captura,
+        canopyHeightM = copa.toDouble(), frontOverlapPct = frontal.toDouble()
+    ).speedMs
+    val relief = remember(vertices, altura, traslape, margen, copa, frontal, captura, terrain, seguirRelieve, homePoint) {
+        val t = terrain?.takeIf { seguirRelieve } ?: return@remember null
+        ReliefPlanner.plan(
+            vertices, margen.toDouble(), lineSpacing, model = t.model, aglM = altura.toDouble(), speedMs = cruiseSpeedMs,
+            profile = profile, homeGroundM = homePoint?.let { t.model.elevationM(it) },
+            coverHalfAlongM = huellaAlto / 2, coverHalfAcrossM = huellaAncho / 2
+        )
+    }
+    val preview = relief?.coverage ?: flatPreview
     val estimate = Photogrammetry.estimate(
         pathLengthM = preview?.pathLengthM ?: 0.0,
-        passes = preview?.passes ?: 0,
+        passes = preview?.turns ?: 0,
         altitudeM = altura.toDouble(),
         overlapPct = traslape.toDouble(),
         p = profile,
         mode = captura,
         canopyHeightM = copa.toDouble(),
-        frontOverlapPct = frontal.toDouble()
+        frontOverlapPct = frontal.toDouble(),
+        reliefExtraS = relief?.route?.extraSeconds(cruiseSpeedMs, profile) ?: 0.0
     )
-    // Cuántas baterías pide la ruta (se recalcula con el punto de origen real en la verificación)
-    val batteries = remember(preview, estimate.speedMs, nombre, altura) {
-        preview?.let {
-            val previewPlan = RouteChecks.previewToPlan(nombre, it, altura.toDouble(), estimate)
-            (SortiePlanner.split(previewPlan, 0, null, estimate.speedMs, profile) as? SplitResult.Ok)?.sorties?.size
-        }
+    // La ruta tal como se va a guardar: con relieve (alturas por waypoint) o de altura fija
+    val previewPlan = remember(preview, relief, estimate, nombre, altura) {
+        relief?.let { RouteChecks.reliefToPlan(nombre, it, estimate) }
+            ?: preview?.let { RouteChecks.previewToPlan(nombre, it, altura.toDouble(), estimate) }
     }
+    // Cuántas baterías pide la ruta (se recalcula con el punto de origen real en la verificación)
+    val batteries = remember(previewPlan, estimate.speedMs) {
+        previewPlan?.let { (SortiePlanner.split(it, 0, null, estimate.speedMs, profile) as? SplitResult.Ok)?.sorties?.size }
+    }
+    val reliefWarnings = relief?.let { ReliefAdvice.warnings(it.route, copa.toDouble(), profile) } ?: emptyList()
+    // Una ruta que pide más de lo que el dron sube no se puede cargar después: no se genera
+    val reliefTooHigh = relief?.let { ReliefAdvice.exceedsMaxAltitude(it.route, profile) } ?: false
     val areaHa = PolygonGeometry.areaSquareMeters(puntos) / 10_000
     val importedPlan = remember(mision?.mision?.rutaWaypointsJson) {
         mision?.mision?.rutaWaypointsJson?.let { runCatching { WaypointPlan.parse(it) }.getOrNull() }
@@ -277,7 +325,16 @@ fun FlightPlanningScreen(
                 HorizontalDivider(Modifier.padding(vertical = 14.dp), color = PanelBorder)
                 SectionLabel("Parámetros de vuelo")
                 Spacer(Modifier.height(10.dp))
-                ParamSlider("Altura", altura, "%.0f m", 20f..120f, 19) { altura = it }
+                ParamSlider(if (seguirRelieve) "Altura sobre el terreno" else "Altura", altura, "%.0f m", 20f..120f, 19) { altura = it }
+                TerrainControls(
+                    seguirRelieve = seguirRelieve,
+                    onToggle = { seguirRelieve = it },
+                    loading = terrainLoading,
+                    terrain = terrain,
+                    relief = relief,
+                    routePossible = flatPreview != null,
+                    onRetry = { terrainRetry++ }
+                )
                 Text("Traslape", fontWeight = FontWeight.SemiBold, color = TextStrong)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)) {
                     OverlapPreset.entries.forEach { preset ->
@@ -340,11 +397,18 @@ fun FlightPlanningScreen(
                     scope.launch { save()?.let { AppStatus.message.value = "Misión guardada" } }
                 }
                 Spacer(Modifier.height(8.dp))
-                PrimaryButton("Generar ruta de vuelo", Icons.Filled.Timeline, Modifier.fillMaxWidth(), enabled = preview != null) {
-                    val p = preview ?: return@PrimaryButton
+                // Con «Seguir el relieve» activo no se genera una ruta plana en silencio: se espera al terreno o se apaga la opción
+                PrimaryButton(
+                    "Generar ruta de vuelo", Icons.Filled.Timeline, Modifier.fillMaxWidth(),
+                    enabled = previewPlan != null && (!seguirRelieve || relief != null) && !reliefTooHigh
+                ) {
+                    val plan = previewPlan ?: return@PrimaryButton
                     scope.launch {
+                        if (plan.waypoints.size > WaypointPlan.MAX_WAYPOINTS) {
+                            AppStatus.message.value = "La ruta tiene ${plan.waypoints.size} waypoints y el máximo es ${WaypointPlan.MAX_WAYPOINTS}: baja el traslape o divide el lote"
+                            return@launch
+                        }
                         val id = save() ?: return@launch
-                        val plan = RouteChecks.previewToPlan(nombre, p, altura.toDouble(), estimate)
                         repo.guardarRuta(id, plan, estimate.photos, estimate.durationMin)
                         AppStatus.message.value = "Ruta generada: ${plan.waypoints.size} waypoints, %.1f km".format(plan.lengthM() / 1000)
                     }
@@ -417,6 +481,15 @@ fun FlightPlanningScreen(
                     SummaryLine("Área", formatArea(areaHa))
                     SummaryLine("Vuelo", "≈ %.0f min".format(estimate.durationMin))
                     batteries?.let { SummaryLine("Baterías", if (it == 1) "1" else "$it (cambio entre salidas)") }
+                    relief?.let { SummaryLine("Relieve", "%.0f m de desnivel".format(it.route.reliefM)) }
+                }
+                if (reliefWarnings.isNotEmpty()) {
+                    Text(
+                        reliefWarnings.joinToString("\n"),
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 90.dp, start = 80.dp, end = 80.dp)
+                            .clip(RoundedCornerShape(8.dp)).background(WarnBg).padding(8.dp),
+                        color = Color(0xFF92400E), style = MaterialTheme.typography.bodySmall
+                    )
                 }
                 if (preview != null && !preview.convex) {
                     Text(
@@ -548,4 +621,45 @@ private fun CoordField(label: String, value: String, modifier: Modifier, onChang
             shape = RoundedCornerShape(10.dp)
         )
     }
+}
+
+/** Interruptor «Seguir el relieve» y el estado del terreno: qué se está haciendo, qué se encontró o por qué no se pudo. */
+@Composable
+private fun TerrainControls(
+    seguirRelieve: Boolean,
+    onToggle: (Boolean) -> Unit,
+    loading: Boolean,
+    terrain: TerrainStore.Loaded?,
+    relief: ReliefPlanner.Result?,
+    /** Con este perímetro y este margen sale alguna ruta (sin mirar el relieve). */
+    routePossible: Boolean,
+    onRetry: () -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Switch(checked = seguirRelieve, onCheckedChange = onToggle)
+        Spacer(Modifier.width(8.dp))
+        Text("Seguir el relieve del terreno", fontWeight = FontWeight.SemiBold, color = TextStrong)
+    }
+    val (text, isWarning) = when {
+        !seguirRelieve -> "Altura fija sobre el punto de despegue: en un terreno con desnivel el dron quedará más cerca o más lejos del cultivo." to false
+        relief != null -> buildString {
+            append(ReliefAdvice.summary(relief.route))
+            when {
+                relief.alongContours -> append(". Las pasadas siguen las curvas de nivel: es el vuelo más corto.")
+                relief.sweepChangedByRelief -> append(". Se giraron las pasadas respecto del lado más corto del lote: con este relieve es el vuelo más corto.")
+                else -> append(".")
+            }
+        } to false
+        loading -> "Cargando el terreno…" to false
+        terrain != null && !terrain.complete ->
+            "Sin datos de terreno (faltan ${terrain.missing} de ${terrain.requested} teselas; hace falta internet una vez). " +
+                "Reintenta o apaga la opción para una ruta de altura fija." to true
+        terrain == null -> "Esperando el perímetro del lote…" to false
+        !routePossible -> "No se pudo trazar la ruta con este perímetro y este margen: baja el margen o revisa el perímetro." to true
+        else -> "Los datos de terreno no cubren todo el lote: apaga la opción para una ruta de altura fija." to true
+    }
+    Text(text, style = MaterialTheme.typography.labelSmall, color = if (isWarning) Color(0xFF92400E) else TextMuted)
+    // Reintentar solo sirve cuando faltan teselas por bajar
+    if (isWarning && terrain != null && !terrain.complete) TextButton(onClick = onRetry) { Text("Reintentar") }
+    Spacer(Modifier.height(4.dp))
 }

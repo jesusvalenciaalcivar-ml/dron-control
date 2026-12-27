@@ -17,9 +17,10 @@ Es una de las dos partes de un sistema mayor:
 
 1. **Conectar** con el dron (SDK de DJI v5, control remoto RC-N1).
 2. **Levantar el lote**: volar a cada esquina y fijar el vértice (con validación de GPS y de que el polígono no se cruce), o escribir las coordenadas.
-   Al marcar, una **mira en el centro de la cámara** ("PUNTO A MARCAR") indica el punto que queda justo bajo el dron, que es la posición que se guarda como vértice (no lo que se ve en la imagen). La mira **se muestra siempre que el dron está en vuelo** y se corre en la imagen según el ángulo del gimbal (`nadirDrop`): con la cámara al suelo (-90°) cae en el centro; al inclinarla baja en la imagen, porque el punto bajo el dron queda cada vez más abajo, y si ya sale de la imagen se pega al borde de abajo en ámbar con el aviso "PUNTO BAJO EL DRON, FUERA DE LA IMAGEN". Usa un campo de visión vertical de ~45,8° (Mini 3, video 16:9) y un modelo de cámara simple: es una guía en hover, no una medición; si en campo se corre, ajustar `MINI3_VERTICAL_FOV_DEG`. Al marcar un vértice con la cámara inclinada, la app la baja sola (`GimbalLook`) para que se vea el punto marcado y **la devuelve al ángulo que tenía en cuanto llega abajo, sin esperar**, avisando en pantalla; si el operador mueve el gimbal a mano mientras baja, no llega al suelo y el regreso se cancela: no se lo quita de las manos. Solo ocurre si el vértice se aceptó, y no se baja al entrar a la pantalla porque al volar a mano se suele mirar al frente. Si el ángulo anterior se desconoce, baja pero no puede volver.
+    Al marcar, una **mira en el centro de la cámara** ("PUNTO A MARCAR") indica el punto que queda justo bajo el dron, que es la posición que se guarda como vértice (no lo que se ve en la imagen). La mira **se muestra siempre que el dron está en vuelo** y se corre en la imagen según el ángulo del gimbal (`nadirDrop`): con la cámara al suelo (-90°) cae en el centro; al inclinarla baja en la imagen, y si ya sale de la imagen se pega al borde de abajo en ámbar con el aviso "PUNTO BAJO EL DRON, FUERA DE LA IMAGEN". Usa el campo de visión vertical del video (`DroneProfile.videoVerticalFovDeg`, ~42,8° en el Mini 3) y un modelo de cámara simple: es una guía en hover, no una medición. Al marcar un vértice con la cámara inclinada, la app la baja sola (`GimbalLook`) para que se vea el punto marcado y **la devuelve al ángulo que tenía en cuanto llega abajo**, avisando en pantalla; si el operador mueve el gimbal a mano mientras baja, el regreso se cancela. Solo ocurre si el vértice se aceptó, y no se baja al entrar a la pantalla. Si el ángulo anterior se desconoce, baja pero no puede volver.
 3. **Planificar**: altura, traslape lateral y frontal, margen interno, altura del cultivo y modo de captura (video o fotos). Calcula la ruta en zigzag,
-   la resolución (GSD), el tiempo, la batería y **cuántas baterías** hacen falta.
+   la resolución (GSD), el tiempo, la batería y **cuántas baterías** hacen falta. La ruta **sigue el relieve**: la altura es sobre el terreno, no sobre el
+   despegue (ver [Ruta que sigue el relieve](#ruta-que-sigue-el-relieve)).
 4. **Verificar**: checklist previo al despegue (batería, GPS, enlace, tarjeta microSD, ruta dentro del lote, punto de origen…) y plan de salidas. Cada punto que falla explica qué significa; si falta el punto de origen, indica cómo se registra y permite fijarlo en la posición del dron ("Fijar aquí").
 5. **Volar** cada salida con Virtual Stick: despega, sube, recorre la ruta grabando, vuelve a casa y se detiene a ~2 m para que el operador decida si es seguro aterrizar.
 6. **Guardar el historial**: lote → misiones → vuelos → salidas, con un registro de vuelo (CSV) por salida.
@@ -34,8 +35,9 @@ Aplicación de una sola `Activity` con Jetpack Compose. La lógica de dominio es
 | Paquete | Responsabilidad | Archivos principales |
 |---|---|---|
 | `survey/` | Geometría del lote y levantamiento del perímetro | `GeoCoord` (`LocalFrame`), `PolygonGeometry`, `SurveySession`, `SurveyVertex` |
-| `planning/` | Fotogrametría y planificación de la ruta | `CoveragePlanner`, `Photogrammetry`, `DroneProfile`, `OverlapPreset`, `RouteChecks` |
-| `mission/` | La ruta, su reparto en baterías y su ejecución | `WaypointPlan`, `SortiePlanner`, `Preflight`, `MissionRunner`, `MissionExecutor`, `FlightLog`, `SdCard`, `DistanceMarker` |
+| `planning/` | Fotogrametría y planificación de la ruta | `CoveragePlanner`, `ReliefPlanner` (+ `ReliefAdvice`), `Photogrammetry`, `DroneProfile`, `OverlapPreset`, `RouteChecks` |
+| `terrain/` | Altura del terreno (modelo de elevación) | `ElevationModel`, `TerrariumTiles` / `TileElevationModel` (puros), `TransitCorridor`, `TerrainStore` (descarga y disco) |
+| `mission/` | La ruta, su reparto en baterías y su ejecución | `WaypointPlan`, `SortiePlanner`, `Preflight`, `MissionRunner`, `MissionExecutor`, `LegGuidance`, `FlightLog`, `SdCard`, `DistanceMarker` |
 | `data/` | Persistencia local (Room) | `AgroDatabase`, `Entities`, `Daos`, `AgroRepository`, `Migrations` |
 | `map/` | Mapa satelital (Mapbox) y mapas sin conexión | `AgroMap`, `MapConfig`, `OfflineMaps`, `NetworkMonitor` |
 | `sdk/` | Conexión con el dron y utilidades del SDK | `DJIConnectionManager`, `DJIUtils`, `AppStatus` |
@@ -59,6 +61,7 @@ Inicio ─► Editor de perímetro ─► Planificación ─► Verificación �
 ```
 
 - `CoveragePlanner` genera el zigzag; `Photogrammetry` convierte altura y traslape en separación entre pasadas, velocidad, tiempo y batería.
+- `ReliefPlanner` añade a ese zigzag el terreno bajo cada waypoint (y los puntos intermedios que hagan falta) y elige la dirección de las pasadas; ver abajo.
 - `SortiePlanner` parte la ruta en **salidas** (una por batería), siempre entre pasadas, y calcula desde dónde reanudar tras una interrupción.
 - `MissionRunner` valida el pre-vuelo, abre el vuelo y la salida en la base y lanza `MissionExecutor`; al terminar, cierra la salida y avanza el punto de reanudación.
 - `MissionExecutor` vuela con Virtual Stick a 10 Hz, graba el video o dispara las fotos y escribe el registro de vuelo.
@@ -67,6 +70,60 @@ Inicio ─► Editor de perímetro ─► Planificación ─► Verificación �
   (formato en [docs/ESTRUCTURA_DE_DATOS.md](docs/ESTRUCTURA_DE_DATOS.md#salida-neventsjsonl-una-línea-json-por-evento)).
 - Durante la misión, la ventana pequeña de la cámara muestra una **"N"** roja sobre su borde que apunta al norte según el rumbo del dron.
   Solo se dibuja con el gimbal a nadir (-90° ± 5°, `isNadir`); con la cámara inclinada o sin dato se oculta, porque el norte ya no caería en el borde.
+
+### Ruta que sigue el relieve
+
+La altura de los waypoints se mantiene **sobre el terreno** (no sobre el despegue), así el GSD y el traslape no cambian aunque el lote tenga desnivel:
+
+1. **Terreno** (`terrain/`): teselas de elevación «Terrarium» (AWS Open Data, zoom 14, ~10 m por píxel), bajadas con internet una sola vez al abrir el lote en
+   Planificación y guardadas en `filesDir/terrain/` (cada una cubre ~2,4 km de lado en el ecuador). Sin internet y sin teselas guardadas no hay ruta con relieve (el
+   interruptor «Seguir el relieve del terreno» se puede apagar para una ruta de altura fija, y el botón no genera una ruta plana en silencio); si la red no responde se
+   deja de intentar con el resto de las teselas.
+2. **Ruta** (`ReliefPlanner`): cada waypoint recibe `alt = suelo + agl − suelo_del_despegue`. Se muestrea el terreno cada 15 m a lo largo de cada tramo y se
+   conservan solo los puntos intermedios que la altura necesita (Douglas–Peucker, tolerancia 2 m). Con desnivel de más de 5 m también se **compara la dirección
+   de las pasadas** (los lados del lote y la de las curvas de nivel) por tiempo de vuelo real y se toma la más corta si ahorra ≥ 2 %: subir y bajar la ladera es más
+   lento que volar a lo largo de ella. La separación entre pasadas no cambia (el GSD es constante).
+3. **Al despegar** (`MissionRunner.startSortie`): el origen real del dron no es el que se supuso al planear, así que las alturas se **recalculan** con el terreno de
+   donde despega (`WaypointPlan.rebasedTo`) antes del pre-vuelo; se usa el mismo modelo para el origen y la ruta, así su sesgo se cancela. Sin datos de terreno del origen
+   no se vuela. Al planear, si el dron ya tiene su origen registrado se usa ese; si no, se supone el punto más bajo de la ruta (alturas todas positivas, del lado seguro
+   para el límite de 120 m). El historial guarda la ruta planeada, no la recalculada. **Una ruta que pide más de 120 m sobre el despegue no se genera** (el botón se apaga con
+   el motivo): no se podría volver a cargar, porque las rutas se validan con ese límite.
+4. **Tránsito** (`TransitCorridor`): el dron sube en vertical sobre el origen y cruza hasta el primer waypoint a una sola altura; si el terreno de ese camino es más
+   alto que el del primer waypoint, sube más (`altura_transito` en el registro). La altura de regreso a casa también cuenta esa altura, y el límite de 120 m del pre-vuelo también.
+   Si el dron no llega a la altura de subida en el tiempo que daría media velocidad vertical + 20 s (p. ej. porque DJI Fly tiene un límite de altura menor), la salida se detiene.
+5. **Ejecutor** (`LegGuidance`): la altura deseada se interpola a lo largo de cada tramo, con la subida del perfil como
+   velocidad vertical previa, y la velocidad horizontal se limita para que el desnivel no pida más del 80 % de `DroneProfile.maxVerticalSpeedMs` (2 m/s). Con terreno
+   plano la altura es constante. `SortiePlanner` y `Photogrammetry` cuentan ese tiempo extra en la batería, el vuelo y el video.
+6. **Puntas del lote** (`CoveragePlanner.addTipSpurs`): el margen interno retira las pasadas del borde y en una punta aguda las retira mucho (un vértice de 8° con 5 m de margen
+   retrocede 36 m, y las pasadas paralelas a un lado no entran en la cuña). Un vértice convexo que la huella de ningún tramo de barrido cubre (0,8 × la huella en la copa, con el rumbo fijo de la ruta) se visita con un waypoint
+   sobre su bisectriz, dentro del lote, enganchado al extremo de pasada más cercano (cuenta como un giro más en la estimación). En lotes normales no añade nada.
+7. **Avisos** (`ReliefAdvice`): relieve que obliga a pasar de 120 m sobre el despegue, menos de 15 m entre el dron y la copa y pendientes de más del 100 %.
+
+**Límites del modelo:** mezcla varias fuentes y no se sabe cuánto de la copa de un cultivo alto refleja; tiene un error de varios metros y no ve lo que cambió desde que se construyó (el Mini 3
+no tiene sensores de obstáculos: vuela con holgura sobre la copa). Los cercos, postes y cables no están en el modelo. El escritorio usa `agl_m` del evento `inicio` como altura de partida
+de las imágenes (ver `ortomosaico/README.md`), porque `alt_m` (sobre el despegue) no sirve para armar el mosaico de un lote más bajo que el despegue.
+
+### Batería y salidas
+
+Una salida no pide nunca la batería llena: `DroneProfile.startBatteryMarginPct` (5 %) es lo que se da por gastado entre conectar, configurar y revisar antes de despegar, y el
+presupuesto de una salida (`missionBudgetS`) es lo que da `100 − margen − reserva` %. Así, en una misión de varias baterías la primera salida pide como mucho el 95 %. La reserva (25 %) es lo que debe quedar al terminar para volver y aterrizar.
+
+### Mapas sin conexión
+
+Se bajan con internet desde «Mapas sin conexión» (Guardadas → Mapas offline): se mueve el mapa, lo que queda en el recuadro se descarga. La pantalla se centra en **tu ubicación**
+(punto azul; botón «Mi ubicación») y muestra el área en km². Funcionamiento (Mapbox Maps SDK v11):
+
+- Para ver el mapa sin internet hacen falta **los estilos y los mosaicos del área**. Una descarga se da por buena cuando terminaron los dos estilos (satélite y estándar) **y** la
+  región; si algo falla, se borra lo bajado y se explica el motivo. Al terminar sale una ventana de confirmación con el tamaño. Las áreas incompletas se marcan en la lista.
+- La descarga vive en `OfflineMaps`, no en la pantalla: cambiar de pestaña no la cancela, y «Descargas» muestra la que está en curso con su avance.
+- Mapbox limita las solicitudes por token y por minuto (HTTP 429) y el almacén de mosaicos reintenta cada ~1 minuto sin avisar. La app limita las solicitudes simultáneas
+  (`OfflineMaps.MAX_REQUESTS_PER_HOST`) y, si la descarga se frena, muestra «Mapbox está limitando las descargas… reintenta en N s» o «Sin avance hace N s». En logcat
+  (etiquetas `OfflineMaps` y `Mapbox`) se ven los 429 y cuánto pide esperar Mapbox.
+- El mapa satelital usa la Raster Tiles API de Mapbox, que requiere una cuenta con método de pago; una cuenta de prueba solo puede usar el mapa estándar.
+- Se descarga del zoom 10 al 18 (`MapConfig.OFFLINE_MAX_ZOOM`). Sin internet el mapa no pasa del zoom 18 (más cerca no hay mosaicos); con internet llega hasta 22.
+- `NetworkMonitor` le avisa a Mapbox si hay internet (`OfflineSwitch`): con un Wi-Fi conectado pero sin internet (p. ej. la red de la PC), Mapbox sirve de una vez lo guardado en vez de esperar a que venza
+  cada petición. Mapas y descargas usan el mismo `TileStore` (se fija en `MapConfig.init`).
+- En «Descargas», tocar un área la abre en el mapa; el interruptor **«Probar sin internet»** hace que Mapbox use solo lo guardado: si el área se ve así, sirve para volar sin señal.
 
 ### Seguridad del vuelo
 
@@ -95,7 +152,7 @@ Se entra desde el botón **Red local** de la pantalla de inicio (`LocalNetworkSc
 - **Registro del enlace con la PC (`network/LinkLog`):** anota conexiones, cortes, reintentos y un resumen por minuto (paquetes, errores, señal del Wi-Fi en dBm, estado del dron) en `Android/data/<app>/files/logs/enlace-pc-AAAA-MM-DD.log`, y lo manda a la PC junto con los registros de vuelo para revisar los cortes después de volar.
 - **Registros de vuelo a la PC (`network/FlightLogSync`):** al cerrar cada salida, si el teléfono está conectado a la PC, le envía por HTTP (puerto 8766) el registro de vuelo y los eventos con las **marcas del video** de cada salida que la PC todavía no tenga; el botón **Enviar vuelos pendientes** (Red Local → PC) hace lo mismo para lo que se voló sin la PC cerca. La PC los guarda en la carpeta de cada vuelo y ahí junta el video de la microSD. Android solo permite HTTP sin cifrar hacia la PC (`192.168.137.1`, ver `res/xml/network_security_config.xml`). Formato en [docs/PROTOCOLO_PC.md](docs/PROTOCOLO_PC.md).
 - **Vista previa de la cámara en la PC (`network/CameraFeed`):** durante la misión, y solo mientras la pantalla de Telemetría de la PC está abierta, manda ~4 imágenes JPEG por segundo (960×540) de la cámara del dron. En otro hilo y descartando imágenes si la red va lenta: no afecta al vuelo. Es solo para mirar; el video bueno queda en la microSD.
-- **Historial a la base de datos de la PC (`network/HistorySync`):** con cada envío de los registros de vuelo va también todo el historial (lotes con su perímetro, misiones, vuelos y salidas); la PC lo guarda por UUID en PostgreSQL, a nombre de quien tiene la sesión allí. Formato en [docs/PROTOCOLO_PC.md](docs/PROTOCOLO_PC.md).
+- **Historial a la base de datos de la PC (`network/HistorySync`):** con cada envío de los registros de vuelo va también todo el historial (lotes con su perímetro, misiones, vuelos y salidas), partido en envíos de ~8 MB con misiones completas porque las rutas de relieve pesan cientos de KB; la PC lo guarda por UUID en PostgreSQL, a nombre de quien tiene la sesión allí. Formato en [docs/PROTOCOLO_PC.md](docs/PROTOCOLO_PC.md).
 
 **Galería del dron** (`ui/GallerySection`, `camera/MediaGalleryManager`)
 - Lista las fotos y videos de la microSD con su miniatura y permite descargarlos al teléfono: `Pictures/AgroScan` (fotos) y `Movies/AgroScan` (videos), vía MediaStore (Android 10+). Un archivo a la vez, con barra de progreso y botón para cancelar.

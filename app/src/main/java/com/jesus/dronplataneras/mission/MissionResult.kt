@@ -45,5 +45,10 @@ data class Options(
     val videoSecondsRequired: Double = 0.0,
     /** Fotos que se tomarán (modo FOTO), para comprobar el espacio de la microSD. */
     val photosRequired: Double = 0.0,
+    /**
+     * Altura sobre el despegue (m) a la que hay que subir antes de ir al primer waypoint para librar el terreno del tránsito
+     * (ver [com.jesus.dronplataneras.terrain.TransitCorridor]); null = basta la del primer waypoint.
+     */
+    val transitAltitudeM: Double? = null,
     val log: FlightLogWriter? = null
 )
